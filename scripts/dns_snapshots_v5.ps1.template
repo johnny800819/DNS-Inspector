@@ -1,0 +1,278 @@
+# -----------------------------------------------------------------
+# PowerShell 腳本：匯出 DNS 伺服器組態快照
+#
+# 版本：v5.1
+# 功能：
+#   1. 定期匯出 DNS 伺服器的 A/AAAA 紀錄與條件式轉寄站。
+#   2. 新增「穩定性檢查」機制，透過延遲與多次比對確保資料完整性。
+#   3. 當穩定性檢查超時失敗時，會使用本機設定寄送郵件告警。
+# -----------------------------------------------------------------
+
+# -----------------------------------------------------------------
+# 第一部分：使用者設定
+# -----------------------------------------------------------------
+
+# 1. 設定匯出檔案的存放資料夾路徑。
+$ExportPath = "C:\AuditLogs\DNS_Snapshots"
+
+# 2. 設定要納入稽核範圍的 IP 位址模式 (若為空陣列 @() 則代表全部納入)。
+$IpAddressPatternsToInclude = @()
+
+# 3. 設定日誌檔案的存放「目錄」。
+$LogDirectory = "C:\AuditLogs\DNS_Snapshots\Logs"
+
+# --- [v5 新增] 郵件告警設定 ---
+# 當「穩定性檢查」失敗時，腳本會使用以下設定寄送告警信。
+$SmtpServer = "your-smtp-server.com"           # SMTP 伺服器位址
+$SmtpPort   = 25                                # SMTP 連接埠 (常見為 25, 587, 465)
+$MailFrom   = "dns-inspector@your-domain.com"   # 寄件人 Email
+$MailTo     = "admin@your-domain.com"           # 收件人 Email (若有多個，請用逗號分隔)
+
+
+# -----------------------------------------------------------------
+# 第二部分：核心邏輯函式
+# -----------------------------------------------------------------
+
+# [v5 新增] 取得穩定 DNS 紀錄的核心函式
+function Get-StableDnsRecords {
+    # --- 函式參數設定 ---
+    $maxAttempts = 15          # 最大嘗試次數 (安全機制)
+    $requiredMatches = 3       # 需要連續成功的比對次數
+    $delaySeconds = 300        # 每次嘗試的間隔時間 (5分鐘)
+    # -----------------------
+
+    $consecutiveMatchCount = 0
+    $previousRecordsHash = ""
+    $stableRecords = $null
+
+    Write-Log -Message "--- 開始執行 DNS 紀錄穩定性檢查 (目標: 連續 $requiredMatches 次一致) ---" -ForegroundColor Cyan
+    
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        Write-Log -Message "=> 第 $attempt/$maxAttempts 次取樣..."
+        
+        $currentRecords = @()
+        try {
+            # 完整地獲取一次當前的所有紀錄
+            Get-DnsServerZone -ErrorAction Stop | Where-Object { $_.ZoneType -eq 'Primary' -and $_.IsReverseLookupZone -eq $false } | ForEach-Object {
+                $currentZoneName = $_.ZoneName
+                Get-DnsServerResourceRecord -ZoneName $currentZoneName -ErrorAction Stop | Where-Object { $_.RecordType -in @('A', 'AAAA') -and (-not $_.Timestamp) } | ForEach-Object {
+                    $ipAddress = ''
+                    if ($_.RecordType -eq 'A') { $ipAddress = $_.RecordData.IPv4Address.IPAddressToString }
+                    elseif ($_.RecordType -eq 'AAAA') { $ipAddress = $_.RecordData.IPv6Address.IPAddressToString }
+                    
+                    $isMatch = $false
+                    if ($IpAddressPatternsToInclude.Count -eq 0) { $isMatch = $true }
+                    else { foreach ($pattern in $IpAddressPatternsToInclude) { if ($ipAddress -like $pattern) { $isMatch = $true; break } } }
+                    
+                    if ($isMatch) {
+                        $hostNamePart = if ($_.HostName -eq '@') { '(與父系相同)' } else { $_.HostName }
+                        $parentDomainPart = $currentZoneName
+                        $fqdnPart = if ($_.HostName -eq '@') { $currentZoneName } else { "$($_.HostName).$($currentZoneName)" }
+                        
+                        $selectedRecord = [PSCustomObject]@{
+                            '名稱 (Name)'              = $hostNamePart
+                            '父系網域名稱 (Parent Domain)' = $parentDomainPart
+                            '完整網域名稱 (FQDN)'      = $fqdnPart
+                            '紀錄類型 (Type)'          = $_.RecordType
+                            'IP位址 (IPAddress)'       = $ipAddress
+                            '時間戳記 (Timestamp)'       = 'Static (N/A)'
+                        }
+                        $currentRecords += $selectedRecord
+                    }
+                }
+            }
+        } catch {
+            Write-Log -Message "[警告] 第 $attempt 次取樣時發生讀取錯誤: $_" -ForegroundColor Yellow
+            $consecutiveMatchCount = 0
+            $previousRecordsHash = "" 
+            Write-Log -Message "計數器已歸零。等待 $delaySeconds 秒後重試..."
+            Start-Sleep -Seconds $delaySeconds
+            continue
+        }
+
+        # 產生本次取樣的資料指紋 (排序後轉換為字串)
+        $currentRecordsHash = $currentRecords | Sort-Object '完整網域名稱 (FQDN)' | Out-String
+
+        # 如果不是第一次取樣，就進行比對
+        if ($attempt -gt 1) {
+            if ($currentRecordsHash -eq $previousRecordsHash) {
+                $consecutiveMatchCount++
+                Write-Log -Message "[成功] 與前一次取樣比對一致 (目前連續 $consecutiveMatchCount/$requiredMatches 次)" -ForegroundColor Green
+            } else {
+                # [日誌紀錄] 偵測到資料變動時，計數器歸零
+                Write-Log -Message "[提示] 偵測到資料變動，連續比對計數器已歸零。" -ForegroundColor Yellow
+                $consecutiveMatchCount = 0
+            }
+        }
+
+        $previousRecordsHash = $currentRecordsHash
+        $stableRecords = $currentRecords
+
+        if ($consecutiveMatchCount -ge $requiredMatches) {
+            Write-Log -Message "已達成連續 $requiredMatches 次比對一致的目標，資料穩定！"
+            return $stableRecords
+        }
+
+        if ($attempt -lt $maxAttempts) {
+            Write-Log -Message "等待 $delaySeconds 秒後進行下一次取樣..."
+            Start-Sleep -Seconds $delaySeconds
+        }
+    }
+
+    # 如果迴圈跑完都沒成功，代表超時
+    Write-Log -Message "[嚴重錯誤] 在 $maxAttempts 次嘗試後，仍無法獲取穩定的 DNS 紀錄快照。" -ForegroundColor Red
+    return $null
+}
+
+
+# -----------------------------------------------------------------
+# 第三部分：工具函式 (日誌與郵件)
+# -----------------------------------------------------------------
+
+# [v5 新增] 寄送失敗通知郵件的函式
+function Send-FailureEmail {
+    param(
+        [string]$Subject,
+        [string]$Body
+    )
+    
+    try {
+        $mailParams = @{
+            SmtpServer = $SmtpServer
+            Port       = $SmtpPort
+            From       = $MailFrom
+            To         = $MailTo.Split(',')
+            Subject    = $Subject
+            Body       = $Body
+            BodyAsHtml = $false
+        }
+        
+        Write-Log -Message "[告警] 準備寄送失敗通知郵件..." -ForegroundColor Yellow
+        Send-MailMessage @mailParams -ErrorAction Stop
+        Write-Log -Message "[成功] 失敗通知郵件已寄送。" -ForegroundColor Green
+    } catch {
+        Write-Log -Message "[嚴重錯誤] 寄送失敗通知郵件時發生錯誤: $_" -ForegroundColor Red
+    }
+}
+
+# 建立一個日誌函式
+function Write-Log {
+    param(
+        [Parameter(Mandatory=$true)][string]$Message,
+        [string]$ForegroundColor = "White"
+    )
+    $logMessage = "[{0}] - {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    try {
+        Add-Content -Path $LogFilePath -Value $logMessage -ErrorAction Stop
+    } catch {
+        Write-Host "[嚴重錯誤] 無法寫入日誌檔案: $LogFilePath" -ForegroundColor Red
+    }
+    Write-Host $Message -ForegroundColor $ForegroundColor
+}
+
+
+# -----------------------------------------------------------------
+# 第四部分：主執行腳本
+# -----------------------------------------------------------------
+
+# 根據當天日期，動態產生 Log 檔案的完整路徑
+$DateStrForLog = Get-Date -Format "yyyy-MM-dd"
+$LogFilePath = Join-Path -Path $LogDirectory -ChildPath "dns_export_${DateStrForLog}.log"
+
+# 檢查並建立日誌檔案的目錄
+if (-not (Test-Path -Path $LogDirectory)) {
+    New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
+}
+
+Write-Log -Message "================== 開始執行 DNS 快照匯出腳本 v5.1 =================="
+
+# 取得目前伺服器的主機名稱，用於檔名中以供識別。
+$HostName = $env:COMPUTERNAME
+$DateStr = Get-Date -Format "yyyy-MM-dd_HHmmss"
+$ZonesFileName = Join-Path -Path $ExportPath -ChildPath "Zones_應用層_${HostName}_${DateStr}.csv"
+$ForwardersFileName = Join-Path -Path $ExportPath -ChildPath "ConditionalForwarders_${HostName}_${DateStr}.csv"
+
+# 檢查指定的匯出路徑是否存在，如果不存在，則強制建立該目錄及其所有上層目錄。
+if (-not (Test-Path -Path $ExportPath)) {
+    Write-Log -Message "[提示] 建立目錄: $ExportPath" -ForegroundColor Yellow
+    New-Item -ItemType Directory -Path $ExportPath -Force
+}
+
+# --- 任務一：匯出正向對應區域的主機(A/AAAA)紀錄 ---
+try {
+    # 呼叫新的函式來獲取穩定的紀錄
+    $stableRecords = Get-StableDnsRecords
+    
+    if ($stableRecords -ne $null) {
+        $stableRecords | Export-Csv -Path $ZonesFileName -NoTypeInformation -Encoding UTF8
+        Write-Log -Message "[成功] 穩定的正向對應區域紀錄已匯出至: $ZonesFileName" -ForegroundColor Green
+    } else {
+        # 如果 Get-StableDnsRecords 回傳 null，代表超時失敗，寄送郵件
+        $subject = "[嚴重錯誤] DNS_Inspector 快照腳本執行失敗 (穩定性檢查超時)"
+        $body = "DNS 快照腳本 (dns_snapshots_v5.1.ps1) 在執行過程中發生嚴重錯誤。`n`n在經過多次嘗試後，仍無法獲取一份穩定的 DNS 正向對應區域快照。`n請檢查主機 $HostName 的日誌檔案以了解詳細資訊。`n`n日誌路徑: $LogFilePath"
+        Send-FailureEmail -Subject $subject -Body $body
+        throw "穩定性檢查超時，已寄送通知郵件。"
+    }
+} catch {
+    Write-Log -Message "[錯誤] 任務一執行失敗: $_" -ForegroundColor Red
+}
+
+# --- 任務二：匯出所有「條件式轉寄站」 ---
+Write-Log -Message "`n--- 開始任務 2/2：匯出 [條件式轉寄站] ---" -ForegroundColor Cyan
+try {
+    $forwarderZones = dnscmd.exe /EnumZones | Where-Object { $_.Trim() -like "* Forwarder *" }
+    if ($forwarderZones) {
+        $forwarderData = foreach ($line in $forwarderZones) {
+            $zoneName = ($line.Trim() -split "\s+")[0]
+            Write-Log -Message "正在處理條件式轉寄站: $zoneName..."
+            $zoneInfo = dnscmd.exe $env:COMPUTERNAME /ZoneInfo $zoneName
+            $ipLines = $zoneInfo | Where-Object { $_.Trim().StartsWith("主要[") }
+            if ($ipLines) {
+                foreach ($ipLine in $ipLines) {
+                    $ipAddress = ($ipLine.Split('=')[-1]).Trim()
+                    [PSCustomObject]@{
+                        ZoneName    = $zoneName
+                        ForwarderIP = $ipAddress
+                    }
+                }
+            }
+        }
+        $forwarderData | Export-Csv -Path $ForwardersFileName -NoTypeInformation -Encoding UTF8
+        Write-Log -Message "[成功] 條件式轉寄站已匯出至: $ForwardersFileName" -ForegroundColor Green
+    } else {
+        Write-Log -Message "[提示] 在 EnumZones 的輸出中找不到類型為 'Forwarder' 的區域。" -ForegroundColor Yellow
+        "" | Out-File -FilePath $ForwardersFileName -Encoding utf8
+        Write-Log -Message "[成功] 已建立空的條件式轉寄站快照檔案: $ForwardersFileName" -ForegroundColor Green
+    }
+} catch {
+    Write-Log -Message "[錯誤] 使用 dnscmd.exe 匯出條件式轉寄站時發生錯誤: $_" -ForegroundColor Red
+}
+
+Write-Log -Message "`n✅ 所有任務完成！"
+Write-Log -Message "========================================================================="
+
+# ============================================================
+# 配置說明
+# ============================================================
+#
+# 本檔案為 dns_snapshots_v5.ps1 的配置範本。
+# 請依照以下步驟進行設定：
+#
+# 1. 複製本檔案並重新命名為 dns_snapshots_v5.ps1
+#    範例指令：Copy-Item dns_snapshots_v5.ps1.template dns_snapshots_v5.ps1
+#
+# 2. 修改第 16-29 行的設定區塊
+#    - ExportPath: 快照檔案存放路徑
+#    - LogDirectory: 日誌檔案存放路徑
+#    - SmtpServer: SMTP 伺服器位址
+#    - SmtpPort: SMTP 連接埠
+#    - MailFrom: 寄件人 Email
+#    - MailTo: 收件人 Email
+#
+# 3. 確保執行此腳本的帳戶具備 DNS 伺服器的讀取權限
+#
+# 注意事項：
+# - dns_snapshots_v5.ps1 包含環境特定資訊，不應提交到版本控制
+# - 本範本檔 (dns_snapshots_v5.ps1.template) 應保留在版本控制中
+#
+# ============================================================

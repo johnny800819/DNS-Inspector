@@ -1,0 +1,83 @@
+[Paths]
+# 1. 存放 DNS 快照檔案的來源資料夾路徑。
+snapshot_directory = C:\AuditLogs\DNS_Snapshots
+
+# 2. 儲存 Excel 稽核報告的目標資料夾路徑。
+report_output_directory = C:\AuditLogs\DNS_Snapshots\Reports
+
+# 3. 日誌檔案的儲存目錄。
+log_directory = C:\AuditLogs\DNS_Snapshots\Logs
+
+[Policy]
+# 4. 設定不同檔案類型的保留天數。
+days_to_keep_snapshots = 30
+days_to_keep_reports = 365
+days_to_keep_logs = 30
+
+# 5. 設定要清理的項目。True 表示要清理，False 表示要保留。
+cleanup_snapshots = True
+cleanup_reports = True
+cleanup_logs = True
+
+[FilePatterns]
+# 6. 用於尋找和清理檔案的模式設定
+# 清理舊檔案時使用的萬用字元模式
+cleanup_snapshot_zones_pattern = Zones_*.csv
+cleanup_snapshot_fw_pattern = ConditionalForwarders_*.csv
+cleanup_report_pattern = DNS_稽核報告_*.xlsx
+cleanup_log_pattern = dns_audit_*.log
+cleanup_log_ps_pattern = dns_export_*.log
+
+# 尋找最新檔案進行比對時使用的檔名前綴
+compare_zones_prefix = Zones_應用層_
+compare_fw_prefix = ConditionalForwarders_
+
+[Email]
+# 7. 錯誤郵件通知設定
+enabled = True
+smtp_server = your-smtp-server.mail.protection.outlook.com
+smtp_port = 25
+sender = system@your-domain.com
+# 請在此處填寫多位收件人的 Email，用逗號分隔
+receivers = admin@your-domain.com
+
+[ReportEmail]
+# 8. 報告郵件通知設定
+enabled = true
+subject = [DNS 稽核通知] DNS 組態變更報告
+receivers = dns-admin@your-domain.com
+attach_report = true
+
+# ============================================================
+# 配置檔使用說明
+# ============================================================
+#
+# 本檔案為 DNS_Inspector 的配置範本。
+# 請依照以下步驟進行設定：
+#
+# 1. 複製本檔案並重新命名為 config.ini
+#    範例指令：Copy-Item config.ini.template config.ini
+#
+# 2. 修改 [Paths] 區塊，設定您的目錄路徑
+#    - 建議使用絕對路徑
+#    - 確保目錄存在或程式有權限建立
+#    - Windows 路徑可使用 \ 或 / 作為分隔符號
+#
+# 3. 調整 [Policy] 區塊的保留天數
+#    - snapshots：建議 30 天（每日產生，保留一個月）
+#    - reports：建議 365 天（稽核證據，保留一年）
+#    - logs：建議 30-90 天（依需求調整）
+#
+# 4. 設定 [Email] 和 [ReportEmail] 的郵件參數
+#    - 確認 SMTP 伺服器位址與連接埠正確
+#    - 若 SMTP 需要認證，請聯絡開發者修改程式碼
+#    - 收件人可填寫多個，用逗號分隔
+#
+# 5. 儲存 config.ini 並確保與執行檔位於同一目錄
+#
+# 注意事項：
+# - config.ini 包含環境特定資訊，不應提交到版本控制
+# - 本範本檔 (config.ini.template) 應保留在版本控制中
+# - 修改配置後建議先測試執行，確認路徑與郵件設定無誤
+#
+# ============================================================

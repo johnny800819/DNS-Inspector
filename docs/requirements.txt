@@ -1,0 +1,54 @@
+# DNS_Inspector 專案相依套件清單
+# Python 版本建議：3.8 或更新版本
+
+# === 核心相依套件 ===
+
+# 資料處理與分析
+pandas==2.3.2
+numpy==2.1.3
+
+# Excel 檔案操作
+openpyxl==3.1.5
+et_xmlfile==2.0.0
+
+# 日期時間處理
+python-dateutil==2.9.0.post0
+pytz==2024.2
+tzdata==2025.2
+
+# === PyInstaller 打包工具 ===
+
+pyinstaller==6.15.0
+pyinstaller-hooks-contrib==2025.8
+pefile==2023.2.7
+pywin32-ctypes==0.2.3
+altgraph==0.17.4
+
+# === 開發工具（可選） ===
+
+# 程式碼格式化
+autopep8==2.3.1
+pycodestyle==2.12.1
+
+# === 其他相依套件 ===
+
+# HTTP 請求（若未來需要 API 整合）
+requests==2.32.5
+urllib3==2.5.0
+certifi==2025.8.3
+charset-normalizer==3.4.3
+idna==3.10
+
+# 通用工具
+packaging==24.2
+setuptools==75.5.0
+six==1.16.0
+
+# === 注意事項 ===
+# 1. 安裝指令：pip install -r requirements.txt
+# 2. 若僅需執行核心功能，只需安裝「核心相依套件」區塊的套件
+# 3. PyInstaller 相關套件僅在需要打包 .exe 時才需安裝
+# 4. 開發工具區塊的套件為非必要，建議開發環境安裝
+
+# === 最小化安裝（僅核心功能） ===
+# pip install pandas openpyxl
